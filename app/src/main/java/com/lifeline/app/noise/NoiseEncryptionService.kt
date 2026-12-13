@@ -69,9 +69,15 @@ class NoiseEncryptionService(private val context: Context) {
     }
     
     private fun initializeSessionManager() {
-        // Create new session manager with current keys
+        // Create new session manager with current keys (30s timeout for BLE multi-fragment PQ handshakes)
         val localPeerID = calculateFingerprint(staticIdentityPublicKey).take(16)
-        sessionManager = NoiseSessionManager(staticIdentityPrivateKey, staticIdentityPublicKey, localPeerID)
+        sessionManager = NoiseSessionManager(
+            localStaticPrivateKey = staticIdentityPrivateKey,
+            localStaticPublicKey = staticIdentityPublicKey,
+            localPeerID = localPeerID,
+            defaultSuite = NoiseSuite.DEFAULT,
+            handshakeTimeoutMs = NoiseSessionManager.PQ_BLE_HANDSHAKE_TIMEOUT_MS
+        )
         
         // Set up session callbacks
         sessionManager.onSessionEstablished = { peerID, remoteStaticKey ->
@@ -161,21 +167,24 @@ class NoiseEncryptionService(private val context: Context) {
      */
     fun clearPersistentIdentity() {
         Log.w(TAG, "Panic: clearing persistent identity and rotating in-memory keys")
-        
+
         // 1. Clear storage
         identityStateManager.clearIdentityData()
-        
+
         // 2. Clear all sessions immediately
         if (::sessionManager.isInitialized) {
             sessionManager.shutdown()
         }
-        
-        // 3. Regenerate keys immediately (in-memory rotation)
+
+        // 3. Zeroize old in-memory private keys before rotating
+        staticIdentityPrivateKey.fill(0)
+        signingPrivateKey.fill(0)
+
+        // 4. Regenerate keys immediately (in-memory rotation)
         loadOrGenerateKeys()
-        
-        // 4. Re-initialize SessionManager with new keys
+
+        // 5. Re-initialize SessionManager with new keys
         initializeSessionManager()
-        
     }
     
     // Handshake Management
@@ -224,6 +233,13 @@ class NoiseEncryptionService(private val context: Context) {
      */
     fun hasEstablishedSession(peerID: String): Boolean {
         return sessionManager.hasEstablishedSession(peerID)
+    }
+
+    /**
+     * Check if the established session with a peer uses Hybrid Post-Quantum encryption (ML-KEM-768 + X25519).
+     */
+    fun isSessionPostQuantum(peerID: String): Boolean {
+        return sessionManager.isSessionPostQuantum(peerID)
     }
     
     /**

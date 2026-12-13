@@ -124,8 +124,13 @@ class SecurityManager(private val encryptionService: EncryptionService, private 
             return false
         }
 
-        // Prevent duplicate handshake processing
-        val exchangeKey = "$peerID-${packet.payload.sliceArray(0 until minOf(16, packet.payload.size)).contentHashCode()}"
+        // Prevent duplicate handshake processing using full SHA-256 over peerID + payload
+        val exchangeDigest = java.security.MessageDigest.getInstance("SHA-256").apply {
+            update(peerID.toByteArray(Charsets.UTF_8))
+            update(0.toByte())
+            update(packet.payload)
+        }.digest()
+        val exchangeKey = "$peerID-${exchangeDigest.toHexString()}"
 
         if (processedKeyExchanges.contains(exchangeKey)) {
             return false
@@ -399,12 +404,14 @@ class SecurityManager(private val encryptionService: EncryptionService, private 
             processedMessages.remove(messageId)
         }
 
-        // Limit the size of processed messages set
+        // Evict strictly oldest entries first (never arbitrary HashSet bucket order)
         if (processedMessages.size > MAX_PROCESSED_MESSAGES) {
             val excess = processedMessages.size - MAX_PROCESSED_MESSAGES
-            val toRemove = processedMessages.take(excess)
-            processedMessages.removeAll(toRemove.toSet())
-            removeFromMessageTimestamps(toRemove)
+            val oldestMessages = synchronized(messageTimestamps) {
+                messageTimestamps.entries.sortedBy { it.value }.take(excess).map { it.key }
+            }
+            processedMessages.removeAll(oldestMessages.toSet())
+            removeFromMessageTimestamps(oldestMessages)
         }
 
         // Expire handshake dedup entries by time so a delayed same-ephemeral delivery
@@ -419,12 +426,14 @@ class SecurityManager(private val encryptionService: EncryptionService, private 
             processedKeyExchanges.remove(exchangeKey)
         }
 
-        // Limit the size of processed key exchanges set
+        // Evict strictly oldest handshake dedup entries first
         if (processedKeyExchanges.size > MAX_PROCESSED_KEY_EXCHANGES) {
             val excess = processedKeyExchanges.size - MAX_PROCESSED_KEY_EXCHANGES
-            val toRemove = processedKeyExchanges.take(excess)
-            processedKeyExchanges.removeAll(toRemove.toSet())
-            toRemove.forEach { keyExchangeTimestamps.remove(it) }
+            val oldestExchanges = synchronized(keyExchangeTimestamps) {
+                keyExchangeTimestamps.entries.sortedBy { it.value }.take(excess).map { it.key }
+            }
+            processedKeyExchanges.removeAll(oldestExchanges.toSet())
+            oldestExchanges.forEach { keyExchangeTimestamps.remove(it) }
         }
     }
     

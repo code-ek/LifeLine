@@ -32,6 +32,23 @@ class ApkWebServer(
         }
     }
 
+    private val apkSha256: String by lazy {
+        try {
+            val digest = java.security.MessageDigest.getInstance("SHA-256")
+            FileInputStream(apkFile).use { fis ->
+                val buf = ByteArray(8192)
+                var read = fis.read(buf)
+                while (read != -1) {
+                    digest.update(buf, 0, read)
+                    read = fis.read(buf)
+                }
+            }
+            digest.digest().joinToString("") { "%02x".format(it) }
+        } catch (e: Exception) {
+            "Unavailable"
+        }
+    }
+
     // Cache the HTML landing page (generated once, reused for all requests)
     private val cachedHtml: String by lazy {
         generateLandingPageHtml()
@@ -80,7 +97,7 @@ class ApkWebServer(
             )
 
             response.addHeader("Content-Disposition", "attachment; filename=\"lifeline-${appVersion}.apk\"")
-            response.addHeader("Accept-Ranges", "bytes")
+            response.addHeader("Accept-Ranges", "none")
 
             response
         } catch (e: Exception) {
@@ -274,6 +291,11 @@ class ApkWebServer(
         <a href="/lifeline.apk" class="download-button">
             📥 Download LifeLine
         </a>
+
+        <div class="info-box" style="margin-bottom: 20px; word-break: break-all; text-align: left;">
+            <div class="info-label">APK SHA-256 Checksum (Verify Offline)</div>
+            <div style="font-family: monospace; font-size: 12px; color: #333;">$apkSha256</div>
+        </div>
 
         <div class="instructions">
             <h3>📱 Installation Instructions</h3>

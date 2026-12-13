@@ -2,151 +2,153 @@ package com.lifeline.app.noise
 
 import android.util.Log
 import com.lifeline.app.noise.southernstorm.protocol.*
-import java.security.SecureRandom
-
 
 /**
- * Individual Noise session for a specific peer - REAL IMPLEMENTATION with noise-java
+ * Individual Noise session for a specific peer.
+ *
+ * Supports Hybrid Post-Quantum Noise (Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256) as the
+ * default baseline suite, with optional legacy Noise_XX_25519_ChaChaPoly_SHA256 compatibility.
  */
 class NoiseSession(
     private val peerID: String,
     private val isInitiator: Boolean,
     private val localStaticPrivateKey: ByteArray,
-    private val localStaticPublicKey: ByteArray
+    private val localStaticPublicKey: ByteArray,
+    val suite: NoiseSuite = NoiseSuite.DEFAULT
 ) {
-    
+
     companion object {
         private const val TAG = "NoiseSession"
         private const val NOISE_XX_PATTERN_LENGTH = 3
-        
-        // Noise Protocol Configuration
-        private const val PROTOCOL_NAME = "Noise_XX_25519_ChaChaPoly_SHA256"
-        
+
         // Rekey thresholds
         private const val REKEY_TIME_LIMIT = com.lifeline.app.util.AppConstants.Noise.REKEY_TIME_LIMIT_MS // 1 hour
         private const val REKEY_MESSAGE_LIMIT = com.lifeline.app.util.AppConstants.Noise.REKEY_MESSAGE_LIMIT_SESSION // 10k messages
-        
-        // XX Pattern Message Sizes
-        private const val XX_MESSAGE_1_SIZE = 32      // -> e (ephemeral key only)
-        private const val XX_MESSAGE_2_SIZE = 96      // <- e, ee, s, es (32 + 48) + 16 (MAC)
-        private const val XX_MESSAGE_3_SIZE = 48      // -> s, se (encrypted static key)
-        
+
         // Maximum payload size for safety
         private const val MAX_PAYLOAD_SIZE = com.lifeline.app.util.AppConstants.Noise.MAX_PAYLOAD_SIZE_BYTES
-        
+
         // Constants for replay protection
         private const val NONCE_SIZE_BYTES = 4
         private const val REPLAY_WINDOW_SIZE = 1024
         private const val REPLAY_WINDOW_BYTES = REPLAY_WINDOW_SIZE / 8 // 128 bytes
         private const val HIGH_NONCE_WARNING_THRESHOLD = com.lifeline.app.util.AppConstants.Noise.HIGH_NONCE_WARNING_THRESHOLD
-        
+
+        private const val PQ_PROLOGUE_PREFIX = "LifeLine-PQ-v2:"
+
         // Sliding Window Replay Protection
-        
+
         /**
-         * Check if nonce is valid for replay protection
+         * Check if nonce is valid for replay protection.
+         * highestReceivedNonce == -1L means no authenticated packet has been received yet.
          */
         private fun isValidNonce(receivedNonce: Long, highestReceivedNonce: Long, replayWindow: ByteArray): Boolean {
+            if (receivedNonce < 0L || receivedNonce > UInt.MAX_VALUE.toLong()) {
+                return false
+            }
+            if (highestReceivedNonce < 0L) {
+                return true
+            }
             if (receivedNonce + REPLAY_WINDOW_SIZE <= highestReceivedNonce) {
                 return false  // Too old, outside window
             }
-            
             if (receivedNonce > highestReceivedNonce) {
                 return true  // Always accept newer nonces
             }
-            
+
             val offset = (highestReceivedNonce - receivedNonce).toInt()
             val byteIndex = offset / 8
             val bitIndex = offset % 8
-            
+
             return (replayWindow[byteIndex].toInt() and (1 shl bitIndex)) == 0  // Not yet seen
         }
-        
+
         /**
-         * Mark nonce as seen in replay window
+         * Mark nonce as seen in replay window. Must only be called AFTER AEAD decryption succeeds.
          */
         private fun markNonceAsSeen(receivedNonce: Long, highestReceivedNonce: Long, replayWindow: ByteArray): Pair<Long, ByteArray> {
-            var newHighestReceivedNonce = highestReceivedNonce
             val newReplayWindow = replayWindow.copyOf()
-            
+
+            if (highestReceivedNonce < 0L) {
+                newReplayWindow.fill(0)
+                newReplayWindow[0] = 1
+                return Pair(receivedNonce, newReplayWindow)
+            }
+
+            var newHighestReceivedNonce = highestReceivedNonce
+
             if (receivedNonce > highestReceivedNonce) {
-                val shift = (receivedNonce - highestReceivedNonce).toInt()
-                
-                if (shift >= REPLAY_WINDOW_SIZE) {
-                    // Clear entire window - shift is too large
+                val shiftLong = receivedNonce - highestReceivedNonce
+                if (shiftLong >= REPLAY_WINDOW_SIZE) {
                     newReplayWindow.fill(0)
                 } else {
-                    // Shift window right by `shift` bits
+                    val shift = shiftLong.toInt()
+                    val byteShift = shift / 8
+                    val bitShift = shift % 8
                     for (i in (REPLAY_WINDOW_BYTES - 1) downTo 0) {
-                        val sourceByteIndex = i - shift / 8
+                        val sourceByteIndex = i - byteShift
                         var newByte = 0
-                        
+
                         if (sourceByteIndex >= 0) {
-                            newByte = (newReplayWindow[sourceByteIndex].toInt() and 0xFF) ushr (shift % 8)
-                            if (sourceByteIndex > 0 && shift % 8 != 0) {
-                                newByte = newByte or ((newReplayWindow[sourceByteIndex - 1].toInt() and 0xFF) shl (8 - shift % 8))
+                            newByte = (newReplayWindow[sourceByteIndex].toInt() and 0xFF) shl bitShift
+                            if (sourceByteIndex > 0 && bitShift != 0) {
+                                newByte = newByte or ((newReplayWindow[sourceByteIndex - 1].toInt() and 0xFF) ushr (8 - bitShift))
                             }
                         }
-                        
+
                         newReplayWindow[i] = (newByte and 0xFF).toByte()
                     }
                 }
-                
+
                 newHighestReceivedNonce = receivedNonce
-                newReplayWindow[0] = (newReplayWindow[0].toInt() or 1).toByte()  // Mark most recent bit as seen
+                newReplayWindow[0] = (newReplayWindow[0].toInt() or 1).toByte()
             } else {
                 val offset = (highestReceivedNonce - receivedNonce).toInt()
                 val byteIndex = offset / 8
                 val bitIndex = offset % 8
                 newReplayWindow[byteIndex] = (newReplayWindow[byteIndex].toInt() or (1 shl bitIndex)).toByte()
             }
-            
+
             return Pair(newHighestReceivedNonce, newReplayWindow)
         }
-        
+
         /**
-         * Extract nonce from combined payload <nonce><ciphertext>
-         * Returns Pair of (nonce, ciphertext) or null if invalid
+         * Extract unsigned 4-byte big-endian nonce from combined payload <nonce><ciphertext>.
          */
-        private fun extractNonceFromCiphertextPayload(combinedPayload: ByteArray): Pair<Long, ByteArray>? {
+        private fun extractNonceFromCiphertextPayload(combinedPayload: ByteArray): Pair<Long, ByteArray> {
             if (combinedPayload.size < NONCE_SIZE_BYTES) {
                 Log.w(TAG, "Combined payload too small: ${combinedPayload.size} < $NONCE_SIZE_BYTES")
-                throw Exception("Combined payload too small: ${combinedPayload.size} < $NONCE_SIZE_BYTES")
+                throw IllegalArgumentException("Combined payload too small: ${combinedPayload.size} < $NONCE_SIZE_BYTES")
             }
-            
-            try {
-                // Extract 4-byte nonce (big-endian)
-                var extractedNonce = 0L
-                for (i in 0 until NONCE_SIZE_BYTES) {
-                    extractedNonce = (extractedNonce shl 8) or (combinedPayload[i].toLong() and 0xFF)
-                }
-                // Extract ciphertext (remaining bytes)
-                val ciphertext = combinedPayload.copyOfRange(NONCE_SIZE_BYTES, combinedPayload.size)
-                return Pair(extractedNonce, ciphertext)
-                
-            } catch (e: Exception) {
-                throw Exception("Failed to extract nonce from payload: ${e.message}")
+
+            var extractedNonce = 0L
+            for (i in 0 until NONCE_SIZE_BYTES) {
+                extractedNonce = (extractedNonce shl 8) or (combinedPayload[i].toLong() and 0xFFL)
             }
+            extractedNonce = extractedNonce and 0xFFFFFFFFL
+            val ciphertext = combinedPayload.copyOfRange(NONCE_SIZE_BYTES, combinedPayload.size)
+            return Pair(extractedNonce, ciphertext)
         }
-        
+
         /**
-         * Convert nonce to 4-byte array (big-endian)
+         * Convert unsigned nonce to 4-byte array (big-endian).
          */
         private fun nonceToBytes(nonce: Long): ByteArray {
             val bytes = ByteArray(NONCE_SIZE_BYTES)
             var value = nonce
             for (i in (NONCE_SIZE_BYTES - 1) downTo 0) {
-                bytes[i] = (value and 0xFF).toByte()
+                bytes[i] = (value and 0xFFL).toByte()
                 value = value ushr 8
             }
             return bytes
         }
     }
-    
+
     // Noise Protocol objects
     private var handshakeState: HandshakeState? = null
     private var sendCipher: CipherState? = null
     private var receiveCipher: CipherState? = null
-    
+
     // Session state
     private var state: NoiseSessionState = NoiseSessionState.Uninitialized
     private val creationTime = System.currentTimeMillis()
@@ -155,34 +157,27 @@ class NoiseSession(
     private var handshakeMessage1: ByteArray? = null
 
     // Session counters
-    private var currentPattern = 0;
+    private var currentPattern = 0
     private var messagesSent = 0L
     private var messagesReceived = 0L
-    
-    // Sliding window replay protection (used during transport encryption/decryption)
-    private var highestReceivedNonce = 0L
+
+    // Sliding window replay protection (-1L sentinel = no packet received yet)
+    private var highestReceivedNonce = -1L
     private var replayWindow = ByteArray(REPLAY_WINDOW_BYTES)
-    
-    // CRITICAL FIX: Enhanced thread safety for cipher operations
-    // The noise-java CipherState objects are NOT thread-safe. Multiple concurrent
-    // decrypt/encrypt operations can corrupt the internal nonce state.
-    private val cipherLock = Any() // Dedicated lock for cipher operations
-    
-    // Remote peer information  
+
+    // Dedicated lock for CipherState nonce and AEAD operations
+    private val cipherLock = Any()
+
+    // Remote peer information
     private var remoteStaticPublicKey: ByteArray? = null
     private var handshakeHash: ByteArray? = null
-    
-    // Session State
-    
-    /**
-     * Session states
-     */
+
     sealed class NoiseSessionState {
         object Uninitialized : NoiseSessionState()
         object Handshaking : NoiseSessionState()
         object Established : NoiseSessionState()
         data class Failed(val error: Throwable) : NoiseSessionState()
-        
+
         override fun toString(): String = when (this) {
             is Uninitialized -> "uninitialized"
             is Handshaking -> "handshaking"
@@ -190,10 +185,11 @@ class NoiseSession(
             is Failed -> "failed: ${error.message}"
         }
     }
-    
+
     fun getState(): NoiseSessionState = state
     fun isEstablished(): Boolean = state is NoiseSessionState.Established
     fun isHandshaking(): Boolean = state is NoiseSessionState.Handshaking
+    fun isPostQuantum(): Boolean = suite.isPostQuantum
     fun getCreationTime(): Long = creationTime
     fun isInitiatorRole(): Boolean = isInitiator
     fun getHandshakeStartMs(): Long? = handshakeStartMs
@@ -204,7 +200,7 @@ class NoiseSession(
     internal fun setLastHandshakeActivityForTest(timestampMs: Long) {
         lastHandshakeActivityMs = timestampMs
     }
-    
+
     init {
         try {
             validateStaticKeys()
@@ -213,10 +209,7 @@ class NoiseSession(
             Log.e(TAG, "Failed to initialize Noise session: ${e.message}")
         }
     }
-    
-    /**
-     * Validate static keys before using them
-     */
+
     private fun validateStaticKeys() {
         if (localStaticPrivateKey.size != 32) {
             throw IllegalArgumentException("Local static private key must be 32 bytes, got ${localStaticPrivateKey.size}")
@@ -224,8 +217,6 @@ class NoiseSession(
         if (localStaticPublicKey.size != 32) {
             throw IllegalArgumentException("Local static public key must be 32 bytes, got ${localStaticPublicKey.size}")
         }
-        
-        // Check for all-zero keys (invalid)
         if (localStaticPrivateKey.all { it == 0.toByte() }) {
             throw IllegalArgumentException("Local static private key cannot be all zeros")
         }
@@ -233,90 +224,95 @@ class NoiseSession(
             throw IllegalArgumentException("Local static public key cannot be all zeros")
         }
     }
-    
-    /**
-     * Initialize the Noise handshake - NOW USES PERSISTENT KEYS with our local fork
-     * Our local fork properly supports setting pre-existing keys, enabling persistent identity
-     */
+
     private fun initializeNoiseHandshake(role: Int) {
         try {
-            handshakeState = HandshakeState(PROTOCOL_NAME, role)
+            val hs = HandshakeState(suite.protocolName, role)
 
-            if (handshakeState?.needsLocalKeyPair() == true) {
-                val localKeyPair = handshakeState?.getLocalKeyPair()
-                if (localKeyPair != null) {
-                    localKeyPair.setPrivateKey(localStaticPrivateKey, 0)
+            // Bind PQ suite ID cryptographically into the Noise transcript prologue.
+            if (suite.isPostQuantum) {
+                val prologue = "$PQ_PROLOGUE_PREFIX${suite.suiteId}".toByteArray(Charsets.UTF_8)
+                hs.setPrologue(prologue, 0, prologue.size)
+            }
 
-                    if (!localKeyPair.hasPrivateKey() || !localKeyPair.hasPublicKey()) {
-                        throw IllegalStateException("Failed to set static identity keys - local fork issue")
-                    }
-                } else {
-                    throw IllegalStateException("HandshakeState returned null for local key pair")
+            if (hs.needsLocalKeyPair()) {
+                val localKeyPair = hs.getLocalKeyPair()
+                    ?: throw IllegalStateException("HandshakeState returned null for local key pair")
+                localKeyPair.setPrivateKey(localStaticPrivateKey, 0)
+                if (!localKeyPair.hasPrivateKey() || !localKeyPair.hasPublicKey()) {
+                    throw IllegalStateException("Failed to set static identity keys")
                 }
             }
-            handshakeState?.start()
-
+            hs.start()
+            handshakeState = hs
         } catch (e: Exception) {
-            Log.e(TAG, "Handshake init failed for $peerID: ${e.message}", e)
+            Log.e(TAG, "Handshake init failed for $peerID (${suite.protocolName}): ${e.message}", e)
             throw e
         }
     }
-    
 
-
-    // Real Handshake Implementation
-    
     /**
-     * Start handshake as INITIATOR
-     * Returns e, the first handshake message for XX pattern (32 bytes)
+     * Start handshake as INITIATOR.
+     * Returns framed Msg 1 (1,216B + 4B header for PQ_XXHFS_MLKEM768, or 32B raw for CLASSIC_XX).
      */
     @Synchronized
     fun startHandshake(): ByteArray {
         if (!isInitiator) {
             throw IllegalStateException("Only initiator can start handshake")
         }
-        
         if (state != NoiseSessionState.Uninitialized) {
             throw IllegalStateException("Handshake already started")
         }
 
         try {
-            // Initialize handshake as initiator 
             initializeNoiseHandshake(HandshakeState.INITIATOR)
             state = NoiseSessionState.Handshaking
+            val now = System.currentTimeMillis()
             if (handshakeStartMs == null) {
-                handshakeStartMs = System.currentTimeMillis()
+                handshakeStartMs = now
             }
-            lastHandshakeActivityMs = System.currentTimeMillis()
-            
-            val messageBuffer = ByteArray(XX_MESSAGE_1_SIZE)
+            lastHandshakeActivityMs = now
+
+            val messageBuffer = ByteArray(suite.message1Size + MAX_PAYLOAD_SIZE)
             val handshakeStateLocal = handshakeState ?: throw IllegalStateException("Handshake state is null")
             val messageLength = handshakeStateLocal.writeMessage(messageBuffer, 0, null, 0, 0)
             currentPattern++
-            val firstMessage = messageBuffer.copyOf(messageLength)
-            handshakeMessage1 = firstMessage
-            
-            // Validate message size matches XX pattern expectations
-            if (firstMessage.size != XX_MESSAGE_1_SIZE) {
-                Log.w(TAG, "XX message 1 size ${firstMessage.size} != expected $XX_MESSAGE_1_SIZE")
+            val rawFirstMessage = messageBuffer.copyOf(messageLength)
+            messageBuffer.fill(0)
+
+            if (rawFirstMessage.size != suite.message1Size) {
+                Log.w(TAG, "${suite.name} msg 1 size ${rawFirstMessage.size} != expected ${suite.message1Size}")
             }
 
-            return firstMessage
+            val wireFirstMessage = NoiseHandshakeFrame.encode(suite, step = 1, rawNoiseMessage = rawFirstMessage)
+            handshakeMessage1 = wireFirstMessage.clone()
+            return wireFirstMessage
         } catch (e: Exception) {
             state = NoiseSessionState.Failed(e)
             Log.e(TAG, "Failed to start handshake with $peerID: ${e.message}")
             throw e
         }
     }
-    
+
     /**
-     * Process incoming handshake as RESPONDER
-     * Returns e, ee
+     * Process incoming handshake message (either framed PQ or raw legacy v1).
      */
     @Synchronized
-    fun processHandshakeMessage(message: ByteArray): ByteArray? {
+    fun processHandshakeMessage(wireMessage: ByteArray): ByteArray? {
         try {
-            // Initialize as responder if receiving first message
+            val decoded = NoiseHandshakeFrame.decode(wireMessage)
+            if (decoded.suite != suite) {
+                throw IllegalArgumentException(
+                    "Handshake suite mismatch for $peerID: expected ${suite.name}, got ${decoded.suite.name}"
+                )
+            }
+            val expectedIncomingStep = currentPattern + 1
+            if (suite.isPostQuantum && decoded.step != expectedIncomingStep) {
+                throw IllegalArgumentException(
+                    "Unexpected PQ handshake step for $peerID: expected $expectedIncomingStep, got ${decoded.step}"
+                )
+            }
+
             if (state == NoiseSessionState.Uninitialized && !isInitiator) {
                 initializeNoiseHandshake(HandshakeState.RESPONDER)
                 state = NoiseSessionState.Handshaking
@@ -324,38 +320,42 @@ class NoiseSession(
                     handshakeStartMs = System.currentTimeMillis()
                 }
             }
-            
+
             if (state != NoiseSessionState.Handshaking) {
                 throw IllegalStateException("Invalid state for handshake: $state")
             }
             lastHandshakeActivityMs = System.currentTimeMillis()
-            
+
             val handshakeStateLocal = handshakeState ?: throw IllegalStateException("Handshake state is null")
-            
-            // Let the Noise library validate message sizes and handle the flow
-            val payloadBuffer = ByteArray(XX_MESSAGE_2_SIZE + MAX_PAYLOAD_SIZE)  // Buffer for any payload data
-            
-            // Read the incoming message - the Noise library will handle validation
-            val payloadLength = handshakeStateLocal.readMessage(message, 0, message.size, payloadBuffer, 0)
+            val rawMessage = decoded.payload
+            val bufferSize = suite.maxHandshakeMessageSize + MAX_PAYLOAD_SIZE
+            val payloadBuffer = ByteArray(bufferSize)
+
+            try {
+                handshakeStateLocal.readMessage(rawMessage, 0, rawMessage.size, payloadBuffer, 0)
+            } finally {
+                payloadBuffer.fill(0)
+            }
             currentPattern++
 
-            // Check what action the handshake state wants us to take next
-            val action = handshakeStateLocal.getAction()
-
-            return when (action) {
+            return when (handshakeStateLocal.getAction()) {
                 HandshakeState.WRITE_MESSAGE -> {
-                    // Noise library says we need to send a response
-                    val responseBuffer = ByteArray(XX_MESSAGE_2_SIZE + MAX_PAYLOAD_SIZE) // Large buffer for any response
+                    val responseBuffer = ByteArray(bufferSize)
                     val responseLength = handshakeStateLocal.writeMessage(responseBuffer, 0, null, 0, 0)
                     currentPattern++
-                    val response = responseBuffer.copyOf(responseLength)
+                    val rawResponse = responseBuffer.copyOf(responseLength)
+                    responseBuffer.fill(0)
 
+                    val wireResponse = NoiseHandshakeFrame.encode(
+                        suite = suite,
+                        step = currentPattern,
+                        rawNoiseMessage = rawResponse
+                    )
                     completeHandshake()
-                    response
+                    wireResponse
                 }
 
                 HandshakeState.SPLIT -> {
-                    // Handshake complete, split into transport keys
                     completeHandshake()
                     null
                 }
@@ -366,17 +366,13 @@ class NoiseSession(
 
                 else -> null
             }
-            
         } catch (e: Exception) {
             state = NoiseSessionState.Failed(e)
             Log.e(TAG, "Handshake failed with $peerID: ${e.message}", e)
             throw e
         }
     }
-    
-    /**
-     * Complete handshake and derive transport keys
-     */
+
     @Synchronized
     private fun completeHandshake() {
         if (currentPattern < NOISE_XX_PATTERN_LENGTH) {
@@ -386,8 +382,6 @@ class NoiseSession(
         try {
             val activeHandshake = handshakeState ?: throw NoiseSessionError.HandshakeFailed
 
-            // Authenticate the remote static key's claimed mesh identity before split creates
-            // transport ciphers or the session can become observable as Established.
             if (!activeHandshake.hasRemotePublicKey()) throw NoiseSessionError.HandshakeFailed
             val remoteDH = activeHandshake.getRemotePublicKey()
                 ?: throw NoiseSessionError.HandshakeFailed
@@ -400,31 +394,27 @@ class NoiseSession(
             }
             remoteStaticPublicKey = authenticatedRemoteKey
 
-            // Only a bound remote identity may derive transport ciphers.
             val cipherPair = activeHandshake.split()
             sendCipher = cipherPair.getSender()
             receiveCipher = cipherPair.getReceiver()
-            
-            // Extract handshake hash for channel binding
-            // getHandshakeHash() exposes the handshake state's backing array. Clone it before
-            // destroy() zeroizes that state, or every completed session appears to have the same
-            // all-zero channel-binding token.
+
             handshakeHash = activeHandshake.getHandshakeHash().clone()
-            
-            // Clean up handshake state
+
             activeHandshake.destroy()
             handshakeState = null
-            
-            messagesSent = 0
-            messagesReceived = 0
+
+            messagesSent = 0L
+            messagesReceived = 0L
             currentPattern = 0
-            
-            // Reset sliding window replay protection for new transport phase
-            highestReceivedNonce = 0L
+
+            highestReceivedNonce = -1L
             replayWindow = ByteArray(REPLAY_WINDOW_BYTES)
-            
+
             state = NoiseSessionState.Established
-            Log.i(TAG, "Handshake established with $peerID (${if (isInitiator) "initiator" else "responder"})")
+            Log.i(
+                TAG,
+                "Handshake established with $peerID (${if (isInitiator) "initiator" else "responder"}, suite=${suite.name})"
+            )
         } catch (e: Exception) {
             state = NoiseSessionState.Failed(e)
             Log.e(TAG, "Failed to complete handshake: ${e.message}")
@@ -433,172 +423,125 @@ class NoiseSession(
     }
 
     // Transport Encryption
-    
+
     /**
-     * Encrypt data in transport mode using real ChaCha20-Poly1305 with nonce synchronization
-     * Returns: <nonce><ciphertext> where nonce is 4 bytes
+     * Encrypt data in transport mode using ChaCha20-Poly1305 with 4-byte nonce synchronization.
      */
     fun encrypt(data: ByteArray): ByteArray {
-        // Pre-check state without holding cipher lock
         if (!isEstablished()) {
             throw IllegalStateException("Session not established")
         }
-        
-        // Critical section: Use dedicated cipher lock to protect CipherState nonce corruption
+
         synchronized(cipherLock) {
-            // Double-check state inside lock
             if (!isEstablished()) {
                 throw IllegalStateException("Session not established during cipher operation")
             }
-            
-            if (sendCipher == null) {
-                throw IllegalStateException("Send cipher not available")
-            }
-            
-            // Check if nonce exceeds 4-byte limit (UInt32 max value)
-            if (messagesSent > UInt.MAX_VALUE.toLong() - 1) {
+            val cipher = sendCipher ?: throw IllegalStateException("Send cipher not available")
+
+            if (messagesSent >= UInt.MAX_VALUE.toLong()) {
                 throw SessionError.NonceExceeded("Nonce value $messagesSent exceeds 4-byte limit")
             }
-            
+
             try {
-                // assert that sendCipher!!.macLength is 16:
-                if (sendCipher!!.macLength != 16) {
+                if (cipher.macLength != 16) {
                     throw IllegalStateException("Send cipher MAC length is not 16")
                 }
-                
-                // Encrypt the data first
-                val ciphertext = ByteArray(data.size + sendCipher!!.macLength) // Add space for MAC tag
-                sendCipher!!.setNonce(messagesSent)
-                val ciphertextLength = sendCipher!!.encryptWithAd(null, data, 0, ciphertext, 0, data.size)
-                
-                // Get the current nonce before incrementing
+
                 val currentNonce = messagesSent
+                val ciphertext = ByteArray(data.size + cipher.macLength)
+                cipher.setNonce(currentNonce)
+                val ciphertextLength = cipher.encryptWithAd(null, data, 0, ciphertext, 0, data.size)
+
                 messagesSent++
-                
-                // Create combined payload: <nonce><ciphertext> (4 bytes for nonce)
+
                 val nonceBytes = nonceToBytes(currentNonce)
                 val combinedPayload = ByteArray(NONCE_SIZE_BYTES + ciphertextLength)
-                
-                // Copy nonce (first 4 bytes)
                 System.arraycopy(nonceBytes, 0, combinedPayload, 0, NONCE_SIZE_BYTES)
-                
-                // Copy ciphertext (remaining bytes)
                 System.arraycopy(ciphertext, 0, combinedPayload, NONCE_SIZE_BYTES, ciphertextLength)
-                
-                // Log high nonce values that might indicate issues
+
                 if (currentNonce > HIGH_NONCE_WARNING_THRESHOLD) {
                     Log.w(TAG, "High send nonce $currentNonce for $peerID - rekey recommended")
                 }
 
                 return combinedPayload
-
+            } catch (e: SessionError) {
+                throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Encryption failed for $peerID: ${e.message}")
                 throw SessionError.EncryptionFailed
             }
         }
     }
-    
+
     /**
-     * Decrypt data in transport mode using real ChaCha20-Poly1305 with sliding window replay protection
-     * Expects: <nonce><ciphertext> where nonce is 4 bytes
+     * Decrypt data in transport mode using ChaCha20-Poly1305 with sliding window replay protection.
      */
     fun decrypt(combinedPayload: ByteArray): ByteArray {
-        // Pre-check state without holding cipher lock
         if (!isEstablished()) {
             throw IllegalStateException("Session not established")
         }
-        
-        // Critical section: Use dedicated cipher lock to protect CipherState nonce corruption
+
         synchronized(cipherLock) {
-            // Double-check state inside lock
             if (!isEstablished()) {
                 throw IllegalStateException("Session not established during cipher operation")
             }
-            
-            if (receiveCipher == null) {
-                throw IllegalStateException("Receive cipher not available")
-            }
+            val cipher = receiveCipher ?: throw IllegalStateException("Receive cipher not available")
 
             try {
-                // Extract nonce and ciphertext from combined payload
-                val nonceAndCiphertext = extractNonceFromCiphertextPayload(combinedPayload)
-                if (nonceAndCiphertext == null) {
-                    Log.e(TAG, "Failed to extract nonce from payload for $peerID")
-                    throw SessionError.DecryptionFailed
-                }
-                
-                val (extractedNonce, ciphertext) = nonceAndCiphertext
+                val (extractedNonce, ciphertext) = extractNonceFromCiphertextPayload(combinedPayload)
 
-                if (ciphertext.size < receiveCipher!!.macLength) {
-                    Log.w(TAG, "Ciphertext too short: ${ciphertext.size} < ${receiveCipher!!.macLength}")
+                if (ciphertext.size < cipher.macLength) {
+                    Log.w(TAG, "Ciphertext too short: ${ciphertext.size} < ${cipher.macLength}")
                     throw SessionError.DecryptionFailed
                 }
 
-                // Validate nonce with sliding window replay protection
                 if (!isValidNonce(extractedNonce, highestReceivedNonce, replayWindow)) {
                     Log.w(TAG, "Replay attack detected: nonce $extractedNonce rejected for $peerID")
                     throw SessionError.DecryptionFailed
                 }
-                
-                // Use the extracted nonce for decryption
-                val plaintext = ByteArray(ciphertext.size) 
 
-                 receiveCipher!!.setNonce(extractedNonce)
-                val plaintextLength = receiveCipher!!.decryptWithAd(null, ciphertext, 0, plaintext, 0, ciphertext.size)
-                
-                // Mark nonce as seen after successful decryption
-                val (newHighestReceivedNonce, newReplayWindow) = markNonceAsSeen(extractedNonce, highestReceivedNonce, replayWindow)
+                val plaintext = ByteArray(ciphertext.size)
+                cipher.setNonce(extractedNonce)
+                val plaintextLength = cipher.decryptWithAd(null, ciphertext, 0, plaintext, 0, ciphertext.size)
+
+                // Mutate replay window and counter ONLY after AEAD authentication succeeds.
+                val (newHighestReceivedNonce, newReplayWindow) = markNonceAsSeen(
+                    extractedNonce,
+                    highestReceivedNonce,
+                    replayWindow
+                )
                 highestReceivedNonce = newHighestReceivedNonce
                 replayWindow = newReplayWindow
+                messagesReceived++
 
-                // Log high nonce values that might indicate issues
                 if (extractedNonce > HIGH_NONCE_WARNING_THRESHOLD) {
                     Log.w(TAG, "High receive nonce $extractedNonce for $peerID - rekey recommended")
                 }
 
                 return plaintext.copyOf(plaintextLength)
-
+            } catch (e: SessionError) {
+                throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Decrypt failed for $peerID: ${e.message} (state=$state, highestNonce=$highestReceivedNonce)")
                 throw SessionError.DecryptionFailed
             }
         }
     }
-    
-    // Session Information
-    
-    /**
-     * Get remote static public key (available after handshake completion)
-     */
-    fun getRemoteStaticPublicKey(): ByteArray? {
-        return remoteStaticPublicKey?.clone()
-    }
-    
-    /**
-     * Get handshake hash for channel binding
-     */
-    fun getHandshakeHash(): ByteArray? {
-        return handshakeHash?.clone()
-    }
-    
-    /**
-     * Check if session needs rekeying
-     */
+
+    fun getRemoteStaticPublicKey(): ByteArray? = remoteStaticPublicKey?.clone()
+
+    fun getHandshakeHash(): ByteArray? = handshakeHash?.clone()
+
     fun needsRekey(): Boolean {
         if (!isEstablished()) return false
-        
         val timeLimit = System.currentTimeMillis() - creationTime > REKEY_TIME_LIMIT
         val messageLimit = (messagesSent + messagesReceived) > REKEY_MESSAGE_LIMIT
-        
         return timeLimit || messageLimit
     }
-    
-    /**
-     * Get session statistics
-     */
+
     fun getSessionStats(): String = buildString {
         appendLine("NoiseSession with $peerID:")
+        appendLine("  Suite: ${suite.protocolName} (PQ=${suite.isPostQuantum})")
         appendLine("  State: $state")
         appendLine("  Role: ${if (isInitiator) "initiator" else "responder"}")
         appendLine("  Messages sent: $messagesSent")
@@ -609,25 +552,17 @@ class NoiseSession(
         appendLine("  Has send cipher: ${sendCipher != null}")
         appendLine("  Has receive cipher: ${receiveCipher != null}")
     }
-    
-    /**
-     * Reset session state
-     */
+
     @Synchronized
     fun reset() {
         try {
-            // Destroy existing state
             destroy()
-            
-            // Reset to uninitialized state (handshake will be initialized when needed)
             state = NoiseSessionState.Uninitialized
-            messagesSent = 0
-            messagesReceived = 0
-            
-            // Reset sliding window replay protection
-            highestReceivedNonce = 0L
+            messagesSent = 0L
+            messagesReceived = 0L
+            currentPattern = 0
+            highestReceivedNonce = -1L
             replayWindow = ByteArray(REPLAY_WINDOW_BYTES)
-            
             remoteStaticPublicKey = null
             handshakeHash = null
         } catch (e: Exception) {
@@ -635,42 +570,34 @@ class NoiseSession(
             Log.e(TAG, "Failed to reset session: ${e.message}")
         }
     }
-    
-    /**
-     * Clean up session resources securely
-     */
+
     @Synchronized
     fun destroy() {
         try {
-            // Destroy Noise objects
             sendCipher?.destroy()
             receiveCipher?.destroy()
             handshakeState?.destroy()
-            
-            // Clear sensitive data
+
             remoteStaticPublicKey?.fill(0)
             handshakeHash?.fill(0)
-            
-            // Null out references
+            handshakeMessage1?.fill(0)
+
             sendCipher = null
             receiveCipher = null
             handshakeState = null
             remoteStaticPublicKey = null
             handshakeHash = null
-            
+            handshakeMessage1 = null
+
             if (state !is NoiseSessionState.Failed) {
                 state = NoiseSessionState.Failed(Exception("Session destroyed"))
             }
-
         } catch (e: Exception) {
             Log.w(TAG, "Error during session cleanup: ${e.message}")
         }
     }
 }
 
-/**
- * Session-specific errors
- */
 sealed class SessionError(message: String, cause: Throwable? = null) : Exception(message, cause) {
     object InvalidState : SessionError("Session in invalid state")
     object NotEstablished : SessionError("Session not established")

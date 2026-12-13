@@ -118,7 +118,7 @@ class NoiseChannelEncryption {
         val key = channelKeys[channel]
             ?: throw IllegalStateException("No key available for channel $channel")
         
-        if (encryptedData.size < 16) { // 12 bytes IV + minimum ciphertext
+        if (encryptedData.size < 28) { // 12 bytes IV + 16 bytes GCM auth tag
             throw IllegalArgumentException("Encrypted data too short")
         }
         
@@ -190,8 +190,11 @@ class NoiseChannelEncryption {
      * Verify key commitment matches our derived key
      */
     fun verifyKeyCommitment(channel: String, commitment: String): Boolean {
-        val ourCommitment = calculateKeyCommitment(channel)
-        return ourCommitment?.lowercase() == commitment.lowercase()
+        val ourCommitment = calculateKeyCommitment(channel) ?: return false
+        return MessageDigest.isEqual(
+            ourCommitment.lowercase().toByteArray(Charsets.UTF_8),
+            commitment.lowercase().toByteArray(Charsets.UTF_8)
+        )
     }
     
     // Channel Key Sharing

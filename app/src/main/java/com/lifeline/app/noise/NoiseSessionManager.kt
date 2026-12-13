@@ -11,7 +11,9 @@ data class NoiseHandshakeProcessingResult(
     /** The bound remote static key only when this exact call completed authentication. */
     val authenticatedRemoteStaticKey: ByteArray? = null,
     /** Handshake hash identifying that exact authenticated Noise generation. */
-    val authenticatedSessionToken: ByteArray? = null
+    val authenticatedSessionToken: ByteArray? = null,
+    /** True when the newly established session used Hybrid Post-Quantum ML-KEM-768 + X25519. */
+    val isPostQuantum: Boolean = false
 )
 
 /** Atomic snapshot of the live authenticated Noise generation. */
@@ -42,26 +44,30 @@ data class NoiseDecryptionResult(
 )
 
 /**
- * SIMPLIFIED Noise session manager - focuses on core functionality only
+ * Manages Noise sessions for all peers with Hybrid Post-Quantum (X25519 + ML-KEM-768)
+ * as the default baseline suite, explicit frame-header collision detection, and
+ * anti-downgrade PQ peer pinning.
  */
 class NoiseSessionManager(
     private val localStaticPrivateKey: ByteArray,
     private val localStaticPublicKey: ByteArray,
-    private val localPeerID: String
+    private val localPeerID: String,
+    private val defaultSuite: NoiseSuite = NoiseSuite.DEFAULT,
+    private val handshakeTimeoutMs: Long = HANDSHAKE_TIMEOUT_MS
 ) {
-    
+
     companion object {
         private const val TAG = "NoiseSessionManager"
-        private const val HANDSHAKE_TIMEOUT_MS = 10_000L
+        const val HANDSHAKE_TIMEOUT_MS = 10_000L
+        const val PQ_BLE_HANDSHAKE_TIMEOUT_MS = 30_000L
         private const val HANDSHAKE_SWEEP_INTERVAL_MS = 2_000L
-        private const val HANDSHAKE_MESSAGE_1_SIZE = 32
         private const val SESSION_TOKEN_SIZE = 32
     }
 
     private val sessions = ConcurrentHashMap<String, NoiseSession>()
-    // An inbound replacement handshake must prove its authenticated static-key binding before it
-    // can evict a working transport session. Keep responder candidates outside the active map.
     private val responderCandidates = ConcurrentHashMap<String, NoiseSession>()
+    // Peers proven to support Hybrid Post-Quantum handshakes cannot be downgraded to classical v1.
+    private val pinnedPqPeers = ConcurrentHashMap.newKeySet<String>()
 
     private val sweepScheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
         Thread(runnable, "NoiseHandshakeSweeper").apply { isDaemon = true }
@@ -76,44 +82,44 @@ class NoiseSessionManager(
             }
         }, HANDSHAKE_SWEEP_INTERVAL_MS, HANDSHAKE_SWEEP_INTERVAL_MS, TimeUnit.MILLISECONDS)
     }
-    
+
     // Callbacks
     var onSessionEstablished: ((String, ByteArray) -> Unit)? = null
     var onSessionFailed: ((String, Throwable) -> Unit)? = null
-    
-    // Simple Session Management
 
-    /**
-     * Add new session for a peer
-     */
+    fun pinPeerPostQuantum(peerID: String) {
+        pinnedPqPeers.add(peerID)
+    }
+
+    fun isPeerPinnedPostQuantum(peerID: String): Boolean = pinnedPqPeers.contains(peerID)
+
+    fun isSessionPostQuantum(peerID: String): Boolean =
+        getSession(peerID)?.let { it.isEstablished() && it.isPostQuantum() } ?: false
+
     @Synchronized
     fun addSession(peerID: String, session: NoiseSession) {
         val previous = sessions.put(peerID, session)
         if (previous != null && previous !== session) previous.destroy()
     }
 
-    /**
-     * Get existing session for a peer
-     */
-    fun getSession(peerID: String): NoiseSession? {
-        val session = sessions[peerID]
-        return session
-    }
-    
-    /**
-     * Remove session for a peer
-     */
+    fun getSession(peerID: String): NoiseSession? = sessions[peerID]
+
     @Synchronized
     fun removeSession(peerID: String) {
         sessions.remove(peerID)?.destroy()
         responderCandidates.remove(peerID)?.destroy()
     }
-    
-    /**
-     * SIMPLIFIED: Initiate handshake - no tie breaker, just start
-     */
+
     @Synchronized
-    fun initiateHandshake(peerID: String, replaceEstablished: Boolean = false): ByteArray? {
+    fun initiateHandshake(
+        peerID: String,
+        replaceEstablished: Boolean = false,
+        suite: NoiseSuite = defaultSuite
+    ): ByteArray? {
+        if (!suite.isPostQuantum && pinnedPqPeers.contains(peerID)) {
+            throw NoiseSessionError.PostQuantumDowngradeRejected(peerID)
+        }
+
         val now = System.currentTimeMillis()
         val existing = getSession(peerID)
         if (existing != null) {
@@ -122,7 +128,7 @@ class NoiseSessionManager(
                     if (!replaceEstablished) {
                         return null
                     }
-                    val candidate = createSession(peerID, isInitiator = true)
+                    val candidate = createSession(peerID, isInitiator = true, suite = suite)
                     responderCandidates.remove(peerID)?.destroy()
                     responderCandidates[peerID] = candidate
                     return try {
@@ -145,27 +151,18 @@ class NoiseSessionManager(
                 }
             }
         }
-        
-        // Create new session as initiator
-        val session = NoiseSession(
-            peerID = peerID,
-            isInitiator = true,
-            localStaticPrivateKey = localStaticPrivateKey,
-            localStaticPublicKey = localStaticPublicKey
-        )
+
+        val session = createSession(peerID, isInitiator = true, suite = suite)
         addSession(peerID, session)
-        
-        try {
-            return session.startHandshake()
+
+        return try {
+            session.startHandshake()
         } catch (e: Exception) {
             if (sessions.remove(peerID, session)) session.destroy()
             throw e
         }
     }
-    
-    /**
-     * Handle incoming handshake message
-     */
+
     fun processHandshakeMessage(peerID: String, message: ByteArray): ByteArray? {
         return processHandshakeMessageWithResult(peerID, message).response
     }
@@ -179,12 +176,25 @@ class NoiseSessionManager(
         var isReplacementCandidate = false
         var establishedRemoteKey: ByteArray? = null
         var establishedSessionToken: ByteArray? = null
+        var establishedPostQuantum = false
         var response: ByteArray? = null
+
+        val decodedHeader = NoiseHandshakeFrame.decode(message)
+        val incomingSuite = decodedHeader.suite
+        val isIncomingMsg1 = NoiseHandshakeFrame.isMessage1(message)
+
+        // Anti-downgrade guard: reject classical v1 handshakes from peers already pinned as PQ-capable.
+        if (!incomingSuite.isPostQuantum && pinnedPqPeers.contains(peerID)) {
+            val err = NoiseSessionError.PostQuantumDowngradeRejected(peerID)
+            Log.w(TAG, err.message ?: "PQ downgrade rejected for $peerID")
+            runCatching { onSessionFailed?.invoke(peerID, err) }
+            throw err
+        }
 
         try {
             val existingCandidate = responderCandidates[peerID]
             if (existingCandidate != null) {
-                activeSession = if (message.size == HANDSHAKE_MESSAGE_1_SIZE) {
+                activeSession = if (isIncomingMsg1) {
                     if (existingCandidate.isInitiatorRole()) {
                         val shouldYield = localPeerID > peerID
                         if (!shouldYield) {
@@ -197,7 +207,7 @@ class NoiseSessionManager(
                     }
                     responderCandidates.remove(peerID, existingCandidate)
                     existingCandidate.destroy()
-                    createSession(peerID, isInitiator = false).also {
+                    createSession(peerID, isInitiator = false, suite = incomingSuite).also {
                         responderCandidates[peerID] = it
                     }
                 } else {
@@ -211,7 +221,7 @@ class NoiseSessionManager(
                 if (session != null &&
                     session.isHandshaking() &&
                     session.isInitiatorRole() &&
-                    message.size == HANDSHAKE_MESSAGE_1_SIZE
+                    isIncomingMsg1
                 ) {
                     val shouldYield = localPeerID > peerID
                     if (shouldYield) {
@@ -225,21 +235,23 @@ class NoiseSessionManager(
 
                 activeSession = when {
                     session == null -> {
-                        createSession(peerID, isInitiator = false).also { sessions[peerID] = it }
+                        createSession(peerID, isInitiator = false, suite = incomingSuite).also {
+                            sessions[peerID] = it
+                        }
                     }
                     session.isEstablished() -> {
                         isReplacementCandidate = true
-                        createSession(peerID, isInitiator = false).also {
+                        createSession(peerID, isInitiator = false, suite = incomingSuite).also {
                             responderCandidates[peerID] = it
                         }
                     }
                     session.isHandshaking() &&
                         !session.isInitiatorRole() &&
-                        message.size == HANDSHAKE_MESSAGE_1_SIZE -> {
-                        // A restarted responder handshake can replace an incomplete session because
-                        // there is no working transport state to preserve.
+                        isIncomingMsg1 -> {
                         if (sessions.remove(peerID, session)) session.destroy()
-                        createSession(peerID, isInitiator = false).also { sessions[peerID] = it }
+                        createSession(peerID, isInitiator = false, suite = incomingSuite).also {
+                            sessions[peerID] = it
+                        }
                     }
                     else -> session
                 }
@@ -261,6 +273,10 @@ class NoiseSessionManager(
                     ?.takeIf { it.size == SESSION_TOKEN_SIZE && it.any { byte -> byte != 0.toByte() } }
                     ?: throw NoiseSessionError.HandshakeFailed
 
+                if (session.isPostQuantum()) {
+                    pinnedPqPeers.add(peerID)
+                }
+
                 if (isReplacementCandidate) {
                     responderCandidates.remove(peerID, session)
                     val previous = sessions.put(peerID, session)
@@ -269,6 +285,7 @@ class NoiseSessionManager(
 
                 establishedRemoteKey = remoteStaticKey
                 establishedSessionToken = sessionToken
+                establishedPostQuantum = session.isPostQuantum()
             }
         } catch (e: Exception) {
             val session = activeSession
@@ -290,27 +307,29 @@ class NoiseSessionManager(
             response = response,
             establishedNow = establishedRemoteKey != null,
             authenticatedRemoteStaticKey = establishedRemoteKey?.clone(),
-            authenticatedSessionToken = establishedSessionToken?.clone()
+            authenticatedSessionToken = establishedSessionToken?.clone(),
+            isPostQuantum = establishedPostQuantum
         )
     }
 
-    private fun createSession(peerID: String, isInitiator: Boolean): NoiseSession = NoiseSession(
+    private fun createSession(
+        peerID: String,
+        isInitiator: Boolean,
+        suite: NoiseSuite = defaultSuite
+    ): NoiseSession = NoiseSession(
         peerID = peerID,
         isInitiator = isInitiator,
         localStaticPrivateKey = localStaticPrivateKey,
-        localStaticPublicKey = localStaticPublicKey
+        localStaticPublicKey = localStaticPublicKey,
+        suite = suite
     )
 
     private fun isHandshakeStale(session: NoiseSession, nowMs: Long): Boolean {
         val lastActivity = session.getLastHandshakeActivityMs() ?: session.getHandshakeStartMs()
         if (lastActivity == null) return false
-        return (nowMs - lastActivity) > HANDSHAKE_TIMEOUT_MS
+        return (nowMs - lastActivity) > handshakeTimeoutMs
     }
 
-    /**
-     * Actively expire handshakes that stopped progressing (lost response, abandoned
-     * responder candidates). Established sessions are never touched here.
-     */
     @Synchronized
     fun cleanupStaleHandshakes(nowMs: Long) {
         sessions.entries.toList().forEach { (peerID, session) ->
@@ -331,10 +350,7 @@ class NoiseSessionManager(
             }
         }
     }
-    
-    /**
-     * SIMPLIFIED: Encrypt data
-     */
+
     @Synchronized
     fun encrypt(data: ByteArray, peerID: String): ByteArray {
         val session = getSession(peerID) ?: throw IllegalStateException("No session found for $peerID")
@@ -344,7 +360,6 @@ class NoiseSessionManager(
         return session.encrypt(data)
     }
 
-    /** Encrypt only if the exact generation that authorized the operation is still active. */
     @Synchronized
     fun encryptForSession(
         data: ByteArray,
@@ -357,10 +372,7 @@ class NoiseSessionManager(
         if (current != expectedSession) throw NoiseSessionError.SessionGenerationChanged
         return session.encrypt(data)
     }
-    
-    /**
-     * SIMPLIFIED: Decrypt data
-     */
+
     fun decrypt(encryptedData: ByteArray, peerID: String): ByteArray =
         decryptWithSession(encryptedData, peerID).plaintext
 
@@ -380,24 +392,12 @@ class NoiseSessionManager(
             ?: throw IllegalStateException("Established session for $peerID has no channel binding")
         return NoiseDecryptionResult(plaintext, authenticatedSession)
     }
-    
-    /**
-     * Check if session is established with peer
-     */
-    fun hasEstablishedSession(peerID: String): Boolean {
-        return getSession(peerID)?.isEstablished() ?: false
-    }
-    
-    /**
-     * Get session state for a peer (for UI state display)
-     */
-    fun getSessionState(peerID: String): NoiseSession.NoiseSessionState {
-        return getSession(peerID)?.getState() ?: NoiseSession.NoiseSessionState.Uninitialized
-    }
-    
-    /**
-     * Get remote static public key for a peer (if session established)
-     */
+
+    fun hasEstablishedSession(peerID: String): Boolean = getSession(peerID)?.isEstablished() ?: false
+
+    fun getSessionState(peerID: String): NoiseSession.NoiseSessionState =
+        getSession(peerID)?.getState() ?: NoiseSession.NoiseSessionState.Uninitialized
+
     fun getRemoteStaticKey(peerID: String): ByteArray? =
         getAuthenticatedSession(peerID)?.remoteStaticKey
 
@@ -408,7 +408,6 @@ class NoiseSessionManager(
         return authenticatedSession(session)
     }
 
-    /** Execute a state transition while preventing replacement/removal of the expected session. */
     @Synchronized
     fun withAuthenticatedSession(
         peerID: String,
@@ -420,13 +419,9 @@ class NoiseSessionManager(
         if (authenticatedSession(session) != expectedSession) return false
         return action()
     }
-    
-    /**
-     * Get handshake hash for channel binding (if session established)
-     */
-    fun getHandshakeHash(peerID: String): ByteArray? {
-        return getAuthenticatedSession(peerID)?.sessionToken
-    }
+
+    fun getHandshakeHash(peerID: String): ByteArray? =
+        getAuthenticatedSession(peerID)?.sessionToken
 
     private fun authenticatedSession(session: NoiseSession): AuthenticatedNoiseSession? {
         val remoteStaticKey = session.getRemoteStaticPublicKey()?.takeIf { it.size == 32 } ?: return null
@@ -435,38 +430,29 @@ class NoiseSessionManager(
         } ?: return null
         return AuthenticatedNoiseSession(remoteStaticKey, sessionToken)
     }
-    
-    /**
-     * Get sessions that need rekeying based on time or message count
-     */
+
     fun getSessionsNeedingRekey(): List<String> {
         return sessions.entries
-            .filter { (_, session) -> 
-                session.isEstablished() && session.needsRekey()
-            }
+            .filter { (_, session) -> session.isEstablished() && session.needsRekey() }
             .map { it.key }
     }
-    
-    /**
-     * Get debug information
-     */
+
     fun getDebugInfo(): String = buildString {
         appendLine("=== Noise Session Manager Debug ===")
+        appendLine("Default suite: ${defaultSuite.protocolName}")
         appendLine("Active sessions: ${sessions.size}")
         appendLine("Responder candidates: ${responderCandidates.size}")
+        appendLine("Pinned PQ peers: ${pinnedPqPeers.size}")
         appendLine("")
-        
+
         if (sessions.isNotEmpty()) {
             appendLine("Sessions:")
             sessions.forEach { (peerID, session) ->
-                appendLine("  $peerID: ${session.getState()}")
+                appendLine("  $peerID: ${session.getState()} (${session.suite.name})")
             }
         }
     }
-    
-    /**
-     * Shutdown manager and clean up all sessions
-     */
+
     @Synchronized
     fun shutdown() {
         sweepScheduler.shutdownNow()
@@ -474,13 +460,11 @@ class NoiseSessionManager(
         responderCandidates.values.forEach { it.destroy() }
         sessions.clear()
         responderCandidates.clear()
+        pinnedPqPeers.clear()
         Log.d(TAG, "Noise session manager shut down")
     }
 }
 
-/**
- * Session-related errors
- */
 sealed class NoiseSessionError(message: String, cause: Throwable? = null) : Exception(message, cause) {
     object SessionNotFound : NoiseSessionError("Session not found")
     object SessionNotEstablished : NoiseSessionError("Session not established")
@@ -489,6 +473,9 @@ sealed class NoiseSessionError(message: String, cause: Throwable? = null) : Exce
     object HandshakeTimeout : NoiseSessionError("Handshake timed out")
     object AlreadyEstablished : NoiseSessionError("Session already established")
     object SessionGenerationChanged : NoiseSessionError("Noise session generation changed")
+    class PostQuantumDowngradeRejected(peerID: String) : NoiseSessionError(
+        "Rejected classical Noise downgrade for post-quantum pinned peer $peerID"
+    )
     class PeerIdentityMismatch(claimedPeerID: String, derivedPeerID: String?) : NoiseSessionError(
         "Authenticated Noise key derives to ${derivedPeerID ?: "invalid"}, not claimed peer $claimedPeerID"
     )

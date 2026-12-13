@@ -118,8 +118,26 @@ class ChannelManager(
     
     // Channel Password and Encryption
     
+    private fun computeKeyCommitment(key: SecretKeySpec): ByteArray {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        digest.update("lifeline-channel-verify-v1:".toByteArray(Charsets.UTF_8))
+        return digest.digest(key.encoded)
+    }
+
     private fun verifyChannelPassword(channel: String, password: String): Boolean {
-        // TODO: REMOVE THIS - FOR TESTING ONLY
+        if (password.isEmpty()) return false
+        val derivedKey = deriveChannelKey(password, channel)
+        val expectedCommitmentHex = channelKeyCommitments[channel]
+        if (expectedCommitmentHex != null) {
+            val candidateHex = computeKeyCommitment(derivedKey).joinToString("") { "%02x".format(it) }
+            val matches = java.security.MessageDigest.isEqual(
+                candidateHex.toByteArray(Charsets.UTF_8),
+                expectedCommitmentHex.lowercase().toByteArray(Charsets.UTF_8)
+            )
+            if (!matches) return false
+        }
+        channelKeys[channel] = derivedKey
+        channelPasswords[channel] = password
         return true
     }
     
@@ -128,7 +146,7 @@ class ChannelManager(
         val factory = javax.crypto.SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256")
         val spec = javax.crypto.spec.PBEKeySpec(
             password.toCharArray(),
-            channelName.toByteArray(),
+            "lifeline-channel-kdf-v1:$channelName".toByteArray(Charsets.UTF_8),
             100000, // 100,000 iterations
             256 // 256-bit key
         )
@@ -144,7 +162,7 @@ class ChannelManager(
         val key = testKey ?: channelKeys[channel] ?: return null
         
         try {
-            if (encryptedContent.size < 16) return null // 12 bytes IV + minimum ciphertext
+            if (encryptedContent.size < 28) return null // 12 bytes IV + 16 bytes GCM auth tag
             
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
             val iv = encryptedContent.sliceArray(0..11)
@@ -170,8 +188,24 @@ class ChannelManager(
         onEncryptedPayload: (ByteArray) -> Unit,
         onFallback: () -> Unit
     ) {
-        // TODO: REIMPLEMENT – REMOVED FOR NOW
-        return
+        val key = channelKeys[channel]
+        if (key == null) {
+            onFallback()
+            return
+        }
+        try {
+            val iv = ByteArray(12)
+            java.security.SecureRandom().nextBytes(iv)
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(Cipher.ENCRYPT_MODE, key, GCMParameterSpec(128, iv))
+            val ciphertext = cipher.doFinal(content.toByteArray(Charsets.UTF_8))
+            val payload = ByteArray(iv.size + ciphertext.size)
+            System.arraycopy(iv, 0, payload, 0, iv.size)
+            System.arraycopy(ciphertext, 0, payload, iv.size, ciphertext.size)
+            onEncryptedPayload(payload)
+        } catch (e: Exception) {
+            onFallback()
+        }
     }
     
     // Channel Management
@@ -220,10 +254,10 @@ class ChannelManager(
     // Password Management
     
     fun setChannelPassword(channel: String, password: String) {
-
+        val key = deriveChannelKey(password, channel)
         channelPasswords[channel] = password
-
-        channelKeys[channel] = deriveChannelKey(password, channel)
+        channelKeys[channel] = key
+        channelKeyCommitments[channel] = computeKeyCommitment(key).joinToString("") { "%02x".format(it) }
 
         state.setPasswordProtectedChannels(
             state.getPasswordProtectedChannelsValue().toMutableSet().apply { add(channel) }

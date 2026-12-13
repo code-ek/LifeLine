@@ -243,22 +243,26 @@ class FragmentManager {
 
                 val expectedTotal = fragmentMetadata[fragmentIDString]?.second ?: fragmentPayload.total
                 if (fragmentMap.size == expectedTotal) {
-                    val reassembledData = mutableListOf<Byte>()
-                    for (i in 0 until expectedTotal) {
-                        fragmentMap[i]?.let { data ->
-                            reassembledData.addAll(data.asIterable())
+                    val metadata = fragmentMetadata[fragmentIDString]
+                    try {
+                        val reassembledData = mutableListOf<Byte>()
+                        for (i in 0 until expectedTotal) {
+                            val chunk = fragmentMap[i] ?: run {
+                                Log.w(TAG, "Missing fragment index $i/$expectedTotal for $fragmentIDString")
+                                return null
+                            }
+                            reassembledData.addAll(chunk.asIterable())
                         }
-                    }
 
-                    val originalPacket = LifeLinePacket.fromBinaryData(reassembledData.toByteArray())
-                    if (originalPacket != null) {
+                        val originalPacket = LifeLinePacket.fromBinaryData(reassembledData.toByteArray())
+                        if (originalPacket != null) {
+                            return originalPacket.copy(ttl = 0u.toUByte())
+                        } else {
+                            Log.e(TAG, "Failed to decode reassembled packet (type=${metadata?.first}, total=${metadata?.second})")
+                        }
+                    } finally {
+                        // Always release buffer slots once all fragments arrive, preventing corrupt-packet memory pinning DoS.
                         removeFragmentSetLocked(fragmentIDString)
-
-                        val suppressedTtlPacket = originalPacket.copy(ttl = 0u.toUByte())
-                        return suppressedTtlPacket
-                    } else {
-                        val metadata = fragmentMetadata[fragmentIDString]
-                        Log.e(TAG, "Failed to decode reassembled packet (type=${metadata?.first}, total=${metadata?.second})")
                     }
                 }
             }
