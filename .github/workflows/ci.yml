@@ -3,8 +3,12 @@ name: Android CI
 on:
   push:
     branches: [main, "feat/**"]
+    paths-ignore:
+      - "**.md"
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "**.md"
 
 jobs:
   unit-tests:
@@ -17,6 +21,13 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
+      - name: Cache Robolectric Maven artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: robolectric-m2-${{ runner.os }}-${{ hashFiles('**/build.gradle*', '**/libs.versions.toml') }}
+          restore-keys: |
+            robolectric-m2-${{ runner.os }}-
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
       - name: Run Debug Unit Tests
